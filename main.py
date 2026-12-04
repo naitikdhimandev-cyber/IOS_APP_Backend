@@ -148,7 +148,7 @@ class RateLimitMiddleware:
 
 
 class RequestGuardMiddleware:
-    """Enforces max payload size, attaches X-Request-ID and X-Process-Time headers."""
+    """Enforces max payload size, attaches X-Request-ID and X-Process-Time headers, and bumps sync version on writes."""
     MAX_BODY_BYTES = 12 * 1024 * 1024  # 12 MB safety cap
 
     def __init__(self, app_instance):
@@ -175,10 +175,16 @@ class RequestGuardMiddleware:
             return
 
         req_id = headers.get(b"x-request-id", b"").decode("utf-8", errors="ignore").strip() or uuid.uuid4().hex[:12]
+        method = scope.get("method", "GET")
+        path = scope.get("path", "/")
         start = time.perf_counter()
 
         async def send_with_meta(message):
             if message["type"] == "http.response.start":
+                status_code = message.get("status", 200)
+                if method in ("POST", "PUT", "DELETE", "PATCH") and status_code < 400:
+                    if not path.startswith("/api/auth/login") and not path.startswith("/api/smart-engine/extract"):
+                        bump_sync_version()
                 elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
                 hdrs = list(message.get("headers", []))
                 hdrs.append((b"x-request-id", req_id.encode()))
@@ -187,6 +193,18 @@ class RequestGuardMiddleware:
             await send(message)
 
         await self.app_instance(scope, receive, send_with_meta)
+
+
+_sync_lock = threading.Lock()
+_sync_version: int = 1
+_sync_updated_at: str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def bump_sync_version() -> int:
+    global _sync_version, _sync_updated_at
+    with _sync_lock:
+        _sync_version += 1
+        _sync_updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return _sync_version
 
 
 app.add_middleware(
@@ -838,6 +856,12 @@ def read_root():
 @app.get("/api/health")
 def read_health():
     return {"status": "healthy", "service": "Outing Backend", "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+@app.get("/api/sync/version")
+def get_sync_version():
+    """Ultra-lightweight (~50B) delta-check endpoint so iOS skips full downloads when nothing changed."""
+    with _sync_lock:
+        return {"version": _sync_version, "updated_at": _sync_updated_at}
 
 # --- AUTHENTICATION ENDPOINTS (REAL ACCOUNTS) ---
 
