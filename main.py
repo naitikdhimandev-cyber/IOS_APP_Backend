@@ -820,31 +820,6 @@ def init_db():
               AND id != 'outing_movie_nov10'
         """)
         
-        # Seed completed memory outing: "Movie" done on Nov 10 (no seed photo, user uploads their own)
-        c.execute("""
-        INSERT OR IGNORE INTO outings (
-            id, title, event_date, venue_name, venue_category, venue_address, notes, creator_id, creator_name, created_at, is_locked, locked_card_id, image_url
-        ) VALUES (
-            'outing_movie_nov10', 'Movie', '2026-11-10T19:30:00Z', 'PVR Cinemas', 'Entertainment', 'Pacific Mall, Rajpur Road, Dehradun', 'Movie night outing. Completed.', 'e1712e37-62d1-4fbf-abc2-4714790ffb09', 'Naitik', '2026-11-10T14:00:00Z', 2, 'card_movie_nov10', ''
-        );
-        """)
-        c.execute("""
-        INSERT OR IGNORE INTO cards (
-            id, outing_id, name, category, location_description, timing, rating, votes, icon_name, created_by, is_locked
-        ) VALUES (
-            'card_movie_nov10', 'outing_movie_nov10', 'PVR Cinemas - Screen 3', 'Movie', 'Pacific Mall, Dehradun', '7:30 PM', 4.8, 3, 'film.fill', 'e1712e37-62d1-4fbf-abc2-4714790ffb09', 1
-        );
-        """)
-        c.execute("""
-        INSERT OR IGNORE INTO rsvps (id, outing_id, user_name, status, user_id, updated_at)
-        VALUES ('rsvp_mov_1', 'outing_movie_nov10', 'Naitik', 'accepted', 'e1712e37-62d1-4fbf-abc2-4714790ffb09', '2026-11-10T14:05:00Z');
-        """)
-        c.execute("""
-        INSERT OR IGNORE INTO rsvps (id, outing_id, user_name, status, user_id, updated_at)
-        VALUES ('rsvp_mov_3', 'outing_movie_nov10', 'Rayyan', 'accepted', '8c9e8607-7728-461d-a4d0-58138613dac3', '2026-11-10T14:07:00Z');
-        """)
-        c.execute("DELETE FROM rsvps WHERE outing_id = 'outing_movie_nov10' AND (user_name = 'Test' OR user_id = '5e9d357f-ef43-482b-8961-c641579250a6');")
-        
         # Migrate crews columns
         cr_cols = [info[1] for info in c.execute("PRAGMA table_info(crews);").fetchall()]
         if 'image_url' not in cr_cols:
