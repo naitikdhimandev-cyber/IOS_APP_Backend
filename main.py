@@ -1597,7 +1597,7 @@ Return ONLY a valid JSON object matching this schema:
 }}"""
 
         # 1. Velona Unified Gateway (OpenAI-compatible)
-        if api_key.startswith("key_") or _RUNTIME_AI_PROVIDER == "velona":
+        if os.environ.get("VELONA_API_KEY") or api_key.startswith("key_") or _RUNTIME_AI_PROVIDER.lower() == "velona":
             models_to_try = ["google/gemini-2.5-flash", "google/gemini-2.5-flash-lite", "openai/gpt-4o-mini"]
             for model_name in models_to_try:
                 velona_payload = {
@@ -1871,7 +1871,8 @@ Return ONLY a valid JSON object matching this schema:
         heuristic_result = cls._infer_with_heuristics(raw_url, canonical_url, domain, meta, shared_by)
 
         if ai_result:
-            final_name = ai_result.get("name") or heuristic_result["name"]
+            ai_name = ai_result.get("name") or ""
+            final_name = heuristic_result["name"] if cls._looks_like_gibberish(ai_name) else ai_name
             final_cat = ai_result.get("category") or heuristic_result["category"]
             final_loc = ai_result.get("location_description") or heuristic_result["location_description"]
             final_timing = ai_result.get("timing") or heuristic_result["timing"]
