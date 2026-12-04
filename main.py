@@ -1244,9 +1244,9 @@ def apple_auth(item: AppleAuthRequest):
         conn.close()
         return {"status": "success", "user": user_dict}
         
-    # 2. Match by email if user previously registered with email
-    if item.email:
-        user = c.execute("SELECT * FROM users WHERE email = ?", (item.email.strip().lower(),)).fetchone()
+    # 2. Match by email ONLY if that account isn't already bound to a different Apple ID
+    if item.email and item.email.strip().lower() not in ("", "apple_user@icloud.com"):
+        user = c.execute("SELECT * FROM users WHERE lower(email) = ? AND (apple_id IS NULL OR apple_id = '')", (item.email.strip().lower(),)).fetchone()
         if user:
             c.execute("UPDATE users SET apple_id = ? WHERE id = ?", (item.apple_id, user["id"]))
             conn.commit()
