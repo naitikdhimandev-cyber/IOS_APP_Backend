@@ -1,12 +1,17 @@
 import os
+import re
 import json
 import time
+import hmac
+import base64
 import shutil
+import smtplib
 import sqlite3
 import hashlib
 import secrets
 import uuid
 import threading
+from email.message import EmailMessage
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -700,10 +705,25 @@ class UserRegisterRequest(BaseModel):
     password: str
     email: Optional[str] = None
     city: Optional[str] = "Dehradun, India"
+    otp_code: Optional[str] = None
+    otp_token: Optional[str] = None
+
+class SignupCheckRequest(BaseModel):
+    username: str
+    phone_number: Optional[str] = None
+
+class SignupSendOTPRequest(BaseModel):
+    email: str
+    username: str
+    phone_number: Optional[str] = None
 
 class UserLoginRequest(BaseModel):
     username_or_email: str
     password: str
+
+class LoginVerifyOTPRequest(BaseModel):
+    otp_code: str
+    otp_token: str
 
 class MessageCreate(BaseModel):
     sender_id: str
@@ -863,27 +883,203 @@ def get_sync_version():
     with _sync_lock:
         return {"version": _sync_version, "updated_at": _sync_updated_at}
 
-# --- AUTHENTICATION ENDPOINTS (REAL ACCOUNTS) ---
+# --- EMAIL OTP HELPERS (STATELESS HMAC-SIGNED FOR SERVERLESS) ---
+
+def _get_otp_secret() -> bytes:
+    raw = os.environ.get("OTP_SECRET") or os.environ.get("VELONA_API_KEY") or "outing-otp-hmac-secret-v1"
+    return hashlib.sha256(raw.encode("utf-8")).digest()
+
+def _mask_email(email: str) -> str:
+    parts = email.split("@", 1)
+    if len(parts) != 2 or len(parts[0]) < 2:
+        return email
+    local, domain = parts
+    return f"{local[0]}***{local[-1]}@{domain}" if len(local) > 2 else f"{local[0]}***@{domain}"
+
+def _create_otp_token(email: str, purpose: str, code: str, user_id: str = "", ttl_seconds: int = 300) -> str:
+    payload = {
+        "email": email.strip().lower(),
+        "purpose": purpose,
+        "user_id": user_id,
+        "code_hash": hashlib.sha256(code.strip().encode("utf-8")).hexdigest(),
+        "exp": int(time.time()) + ttl_seconds,
+        "nonce": secrets.token_hex(8),
+    }
+    payload_b64 = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    sig = hmac.new(_get_otp_secret(), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload_b64}.{sig}"
+
+def _verify_otp_token(token: str, code: str, expected_purpose: str, expected_email: Optional[str] = None) -> dict:
+    if not token or "." not in token or not code:
+        raise HTTPException(status_code=400, detail="Verification code and token are required.")
+    try:
+        payload_b64, sig = token.split(".", 1)
+        expected_sig = hmac.new(_get_otp_secret(), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+        if not secrets.compare_digest(sig, expected_sig):
+            raise HTTPException(status_code=401, detail="Invalid verification session. Please request a new code.")
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8"))
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=401, detail="Invalid verification session. Please request a new code.")
+
+    if payload.get("purpose") != expected_purpose:
+        raise HTTPException(status_code=401, detail="Verification token mismatch.")
+    if int(time.time()) > int(payload.get("exp", 0)):
+        raise HTTPException(status_code=401, detail="Verification code expired. Please request a new code.")
+    if expected_email and payload.get("email") != expected_email.strip().lower():
+        raise HTTPException(status_code=400, detail="Email does not match the verification code.")
+
+    submitted_hash = hashlib.sha256(code.strip().encode("utf-8")).hexdigest()
+    if not secrets.compare_digest(submitted_hash, payload.get("code_hash", "")):
+        raise HTTPException(status_code=401, detail="Incorrect verification code. Please check your email and try again.")
+    return payload
+
+def send_otp_email(to_email: str, code: str, purpose: str) -> None:
+    subject = f"Outing Verification Code: {code}"
+    action_label = "complete your account sign up" if purpose == "signup" else "sign in to your Outing account"
+    body_text = (
+        f"Hi there,\n\n"
+        f"Your Outing verification code is: {code}\n\n"
+        f"Enter this 6-digit code in the app to {action_label}.\n"
+        f"This code expires in 5 minutes.\n\n"
+        f"If you didn't request this, you can safely ignore this email."
+    )
+
+    resend_key = os.environ.get("RESEND_API_KEY", "").strip()
+    smtp_email = os.environ.get("SMTP_EMAIL", "").strip()
+    smtp_pass = os.environ.get("SMTP_APP_PASSWORD", "").strip()
+
+    if resend_key:
+        import urllib.request
+        from_addr = os.environ.get("RESEND_FROM_EMAIL", "Outing <onboarding@resend.dev>")
+        req = urllib.request.Request(
+            "https://api.resend.com/emails",
+            data=json.dumps({
+                "from": from_addr,
+                "to": [to_email],
+                "subject": subject,
+                "text": body_text,
+            }).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {resend_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                if resp.status >= 400:
+                    raise HTTPException(status_code=502, detail="Failed to deliver verification email.")
+            return
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Email delivery error: {e}")
+
+    if smtp_email and smtp_pass:
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = f"Outing <{smtp_email}>"
+        msg["To"] = to_email
+        msg.set_content(body_text)
+        try:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=8) as server:
+                server.login(smtp_email, smtp_pass)
+                server.send_message(msg)
+            return
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Could not send verification email: {e}")
+
+    raise HTTPException(
+        status_code=503,
+        detail="Email verification is not configured on the server. Set SMTP_EMAIL & SMTP_APP_PASSWORD (or RESEND_API_KEY) in Vercel.",
+    )
+
+# --- AUTHENTICATION ENDPOINTS (REAL ACCOUNTS + EMAIL OTP) ---
+
+@app.post("/api/auth/register/check")
+def check_signup_availability(item: SignupCheckRequest):
+    """Validates username/phone availability before email OTP without writing to DB."""
+    conn = get_db()
+    c = conn.cursor()
+    clean_username = item.username.strip().lower()
+    clean_phone = item.phone_number.strip() if item.phone_number else None
+
+    if len(clean_username) < 3:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Username must be at least 3 characters.")
+    if c.execute("SELECT id FROM users WHERE lower(username) = ?", (clean_username,)).fetchone():
+        conn.close()
+        raise HTTPException(status_code=400, detail="Username already taken. Please choose another.")
+    if clean_phone and c.execute("SELECT id FROM users WHERE phone_number = ?", (clean_phone,)).fetchone():
+        conn.close()
+        raise HTTPException(status_code=400, detail="Phone number already registered. Please sign in.")
+    conn.close()
+    return {"status": "available"}
+
+@app.post("/api/auth/signup/send-otp")
+def send_signup_otp(item: SignupSendOTPRequest):
+    """Sends a 6-digit OTP to the user's email without creating any DB record yet."""
+    clean_email = item.email.strip().lower()
+    clean_username = item.username.strip().lower()
+    clean_phone = item.phone_number.strip() if item.phone_number else None
+
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", clean_email):
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+
+    conn = get_db()
+    c = conn.cursor()
+    if c.execute("SELECT id FROM users WHERE lower(email) = ?", (clean_email,)).fetchone():
+        conn.close()
+        raise HTTPException(status_code=400, detail="This email is already registered. Please sign in instead.")
+    if c.execute("SELECT id FROM users WHERE lower(username) = ?", (clean_username,)).fetchone():
+        conn.close()
+        raise HTTPException(status_code=400, detail="Username already taken. Please choose another.")
+    if clean_phone and c.execute("SELECT id FROM users WHERE phone_number = ?", (clean_phone,)).fetchone():
+        conn.close()
+        raise HTTPException(status_code=400, detail="Phone number already registered. Please sign in.")
+    conn.close()
+
+    code = f"{secrets.randbelow(900000) + 100000}"
+    send_otp_email(clean_email, code, purpose="signup")
+    token = _create_otp_token(email=clean_email, purpose="signup", code=code, ttl_seconds=300)
+    return {
+        "status": "sent",
+        "otp_token": token,
+        "masked_email": _mask_email(clean_email),
+        "expires_in": 300,
+    }
 
 @app.post("/api/auth/register")
 def register(item: UserRegisterRequest):
     import uuid
+    clean_username = item.username.strip().lower()
+    clean_phone = item.phone_number.strip() if item.phone_number else None
+    clean_email = item.email.strip().lower() if (item.email and item.email.strip()) else ""
+    clean_name = item.full_name.strip()
+    clean_city = item.city.strip() if item.city else "Dehradun, India"
+
+    if not clean_email or not item.otp_code or not item.otp_token:
+        raise HTTPException(status_code=400, detail="Email verification code is required before creating an account.")
+
+    # Verify OTP FIRST — zero DB writes occur if verification fails!
+    _verify_otp_token(
+        token=item.otp_token,
+        code=item.otp_code,
+        expected_purpose="signup",
+        expected_email=clean_email,
+    )
+
     conn = get_db()
     c = conn.cursor()
     
-    clean_username = item.username.strip().lower()
-    clean_phone = item.phone_number.strip() if item.phone_number else None
-    clean_email = item.email.strip().lower() if (item.email and item.email.strip()) else f"{clean_username}@outing.app"
-    clean_name = item.full_name.strip()
-    clean_city = item.city.strip() if item.city else "Dehradun, India"
-    
-    # 1. Check if username exists
-    existing = c.execute("SELECT id FROM users WHERE username = ? OR email = ?", (clean_username, clean_email)).fetchone()
+    # Double-check uniqueness atomically before insert
+    existing = c.execute("SELECT id FROM users WHERE lower(username) = ? OR lower(email) = ?", (clean_username, clean_email)).fetchone()
     if existing:
         conn.close()
-        raise HTTPException(status_code=400, detail="Username already registered. Please choose another or sign in.")
+        raise HTTPException(status_code=400, detail="Username or email already registered. Please sign in.")
         
-    # 2. Check if phone number already registered
     if clean_phone:
         existing_p = c.execute("SELECT id FROM users WHERE phone_number = ?", (clean_phone,)).fetchone()
         if existing_p:
@@ -921,26 +1117,93 @@ def register(item: UserRegisterRequest):
         }
     }
 
+@app.post("/api/auth/login/send-otp")
+def login_send_otp(item: UserLoginRequest):
+    """Step 1 of Login: verifies username/email + password, then emails 6-digit OTP without logging in yet."""
+    conn = get_db()
+    c = conn.cursor()
+    query_raw = item.username_or_email.strip()
+    query_lower = query_raw.lower()
+
+    user = c.execute("""
+        SELECT * FROM users
+        WHERE lower(username) = ? OR lower(email) = ?
+    """, (query_lower, query_lower)).fetchone()
+
+    if not user:
+        conn.close()
+        raise HTTPException(status_code=401, detail="Account not found. Please check your username or email.")
+
+    if not verify_password(item.password, user["password_salt"], user["password_hash"]):
+        conn.close()
+        raise HTTPException(status_code=401, detail="Incorrect password. Please try again.")
+
+    user_email = (user["email"] or "").strip().lower()
+    user_id = user["id"]
+    conn.close()
+
+    if not user_email or "@" not in user_email:
+        raise HTTPException(status_code=400, detail="No valid email is linked to this account.")
+
+    code = f"{secrets.randbelow(900000) + 100000}"
+    send_otp_email(user_email, code, purpose="login")
+    token = _create_otp_token(email=user_email, purpose="login", code=code, user_id=user_id, ttl_seconds=300)
+    return {
+        "status": "otp_required",
+        "otp_token": token,
+        "masked_email": _mask_email(user_email),
+        "expires_in": 300,
+    }
+
+@app.post("/api/auth/login/verify-otp")
+def login_verify_otp(item: LoginVerifyOTPRequest):
+    """Step 2 of Login: verifies OTP and ONLY THEN returns the authenticated user object."""
+    payload = _verify_otp_token(
+        token=item.otp_token,
+        code=item.otp_code,
+        expected_purpose="login",
+    )
+    user_id = payload.get("user_id")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Invalid login verification session.")
+
+    conn = get_db()
+    user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not user:
+        conn.close()
+        raise HTTPException(status_code=404, detail="User account no longer exists.")
+
+    user_dict = {
+        "id": user["id"],
+        "username": user["username"],
+        "email": user["email"],
+        "full_name": user["full_name"],
+        "city": user["city"],
+        "avatar_color": user["avatar_color"],
+        "phone_number": user["phone_number"] if ("phone_number" in user.keys() and user["phone_number"]) else None,
+        "bio": user["bio"] if ("bio" in user.keys() and user["bio"]) else None,
+        "profile_image_base64": user["profile_image_base64"] if ("profile_image_base64" in user.keys() and user["profile_image_base64"]) else None
+    }
+    conn.close()
+    return {"status": "success", "user": user_dict}
+
 @app.post("/api/auth/login")
 def login(item: UserLoginRequest):
     conn = get_db()
     c = conn.cursor()
     query_raw = item.username_or_email.strip()
     query_lower = query_raw.lower()
-    digits_only = "".join(ch for ch in query_raw if ch.isdigit())
     
-    # Match by username, phone number, or email
+    # Match by username or email
     user = c.execute("""
         SELECT * FROM users 
         WHERE lower(username) = ? 
-           OR lower(email) = ? 
-           OR phone_number = ? 
-           OR (phone_number IS NOT NULL AND REPLACE(REPLACE(REPLACE(phone_number, ' ', ''), '-', ''), '+', '') = ?)
-    """, (query_lower, query_lower, query_raw, digits_only if len(digits_only) >= 7 else query_raw)).fetchone()
+           OR lower(email) = ?
+    """, (query_lower, query_lower)).fetchone()
     
     if not user:
         conn.close()
-        raise HTTPException(status_code=401, detail="Account not found. Please check your username, phone number, or password.")
+        raise HTTPException(status_code=401, detail="Account not found. Please check your username or email.")
     
     if not verify_password(item.password, user["password_salt"], user["password_hash"]):
         conn.close()
