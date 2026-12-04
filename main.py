@@ -184,12 +184,17 @@ class RequestGuardMiddleware:
         path = scope.get("path", "/")
         start = time.perf_counter()
 
+        # Hydrate SQLite from MongoDB Atlas before handling API requests if a newer version exists
+        if path.startswith("/api/") and path != "/api/health":
+            mongo_hydrate_if_stale(force_version_check=(path == "/api/sync/version" or method != "GET"))
+
         async def send_with_meta(message):
             if message["type"] == "http.response.start":
                 status_code = message.get("status", 200)
                 if method in ("POST", "PUT", "DELETE", "PATCH") and status_code < 400:
-                    if not path.startswith("/api/auth/login") and not path.startswith("/api/smart-engine/extract"):
-                        bump_sync_version()
+                    if not path.startswith("/api/auth/login") and not path.startswith("/api/auth/signup/send-otp") and not path.startswith("/api/auth/register/check") and not path.startswith("/api/smart-engine/extract"):
+                        new_ver = bump_sync_version()
+                        mongo_sync_tables_for_path(path, new_ver)
                 elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
                 hdrs = list(message.get("headers", []))
                 hdrs.append((b"x-request-id", req_id.encode()))
@@ -210,6 +215,183 @@ def bump_sync_version() -> int:
         _sync_version += 1
         _sync_updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         return _sync_version
+
+# --- MONGODB ATLAS PERSISTENCE LAYER (outing_db) ---
+_mongo_client = None
+_mongo_db = None
+_mongo_lock = threading.RLock()
+_local_mongo_version: Optional[int] = None
+_last_mongo_check: float = 0.0
+
+MONGO_TABLE_PKS = {
+    "users": ("id",),
+    "crews": ("id",),
+    "crew_members": ("crew_id", "user_id"),
+    "stories": ("id",),
+    "friendships": ("user_id", "friend_id"),
+    "friend_requests": ("id",),
+    "outings": ("id",),
+    "rsvps": ("id",),
+    "cards": ("id",),
+    "card_votes": ("card_id", "user_id"),
+    "card_locks": ("card_id", "user_id"),
+    "messages": ("id",),
+    "friend_locations": ("user_id",),
+    "memories": ("id",),
+    "explore_spots": ("id",),
+}
+
+def get_mongo_db():
+    global _mongo_client, _mongo_db
+    uri = os.environ.get("MONGODB_URI", "").strip()
+    if not uri:
+        return None
+    if _mongo_db is not None:
+        return _mongo_db
+    with _mongo_lock:
+        if _mongo_db is not None:
+            return _mongo_db
+        try:
+            from pymongo import MongoClient
+            _mongo_client = MongoClient(uri, serverSelectionTimeoutMS=6000)
+            db_name = os.environ.get("MONGODB_DB", "outing_db").strip() or "outing_db"
+            _mongo_db = _mongo_client[db_name]
+            return _mongo_db
+        except Exception as e:
+            print(f"[MongoDB] Connection init note: {e}")
+            return None
+
+def _row_mongo_id(row_dict: dict, pk_cols: tuple[str, ...]) -> str:
+    return "|".join(str(row_dict.get(c, "")) for c in pk_cols)
+
+def _sync_single_table_to_mongo(mdb, conn: sqlite3.Connection, table: str):
+    pk_cols = MONGO_TABLE_PKS.get(table)
+    if not pk_cols:
+        return
+    rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+    docs = []
+    for r in rows:
+        d = dict(r)
+        d["_id"] = _row_mongo_id(d, pk_cols)
+        docs.append(d)
+    coll = mdb[table]
+    coll.delete_many({})
+    if docs:
+        coll.insert_many(docs, ordered=False)
+
+def _tables_for_path(path: str) -> list[str]:
+    if path.startswith("/api/auth/") or path.startswith("/api/users"):
+        return ["users", "friend_locations"]
+    if "/messages" in path:
+        return ["messages"]
+    if "/rsvp" in path or "/leave" in path:
+        return ["rsvps", "card_locks", "card_votes"]
+    if "/cards" in path:
+        return ["cards", "card_votes", "card_locks", "outings"]
+    if "/memories" in path:
+        return ["memories"]
+    if "/stories" in path:
+        return ["stories"]
+    if "/crews" in path:
+        return ["crews", "crew_members"]
+    if "/friends" in path or "/proximity" in path:
+        return ["friendships", "friend_requests", "rsvps"]
+    if "/location" in path:
+        return ["friend_locations"]
+    if "/explore" in path:
+        return ["explore_spots"]
+    if "/outings" in path:
+        return ["outings", "rsvps", "cards", "card_votes", "card_locks", "messages", "memories"]
+    return list(MONGO_TABLE_PKS.keys())
+
+def mongo_sync_tables_for_path(path: str, new_version: int):
+    mdb = get_mongo_db()
+    if mdb is None:
+        return
+    global _local_mongo_version
+    with _mongo_lock:
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=15.0)
+            conn.row_factory = sqlite3.Row
+            for tbl in _tables_for_path(path):
+                _sync_single_table_to_mongo(mdb, conn, tbl)
+            conn.close()
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            mdb["sync_meta"].update_one(
+                {"_id": "state"},
+                {"$set": {"version": new_version, "updated_at": now_iso}},
+                upsert=True,
+            )
+            _local_mongo_version = new_version
+        except Exception as e:
+            print(f"[MongoDB] Write sync note: {e}")
+
+def mongo_hydrate_if_stale(force_version_check: bool = False):
+    global _local_mongo_version, _last_mongo_check, _sync_version, _sync_updated_at
+    mdb = get_mongo_db()
+    if mdb is None:
+        return
+    now_m = time.monotonic()
+    if not force_version_check and _local_mongo_version is not None and (now_m - _last_mongo_check) < 5.0:
+        return
+    with _mongo_lock:
+        try:
+            _last_mongo_check = now_m
+            meta = mdb["sync_meta"].find_one({"_id": "state"})
+            if not meta:
+                # First-time seed: push bundled SQLite tables into MongoDB Atlas!
+                _ensure_sqlite_ready()
+                conn = sqlite3.connect(DB_PATH, timeout=15.0)
+                conn.row_factory = sqlite3.Row
+                for tbl in MONGO_TABLE_PKS:
+                    _sync_single_table_to_mongo(mdb, conn, tbl)
+                conn.close()
+                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                mdb["sync_meta"].update_one(
+                    {"_id": "state"},
+                    {"$set": {"version": 1, "updated_at": now_iso}},
+                    upsert=True,
+                )
+                _local_mongo_version = 1
+                _sync_version = 1
+                _sync_updated_at = now_iso
+                return
+
+            remote_ver = int(meta.get("version", 1))
+            remote_updated = meta.get("updated_at") or _sync_updated_at
+            if _local_mongo_version == remote_ver:
+                return
+
+            # Hydrate SQLite from MongoDB Atlas
+            _ensure_sqlite_ready()
+            with db_write_lock:
+                conn = sqlite3.connect(DB_PATH, timeout=30.0)
+                conn.execute("PRAGMA foreign_keys = OFF;")
+                for tbl in MONGO_TABLE_PKS:
+                    docs = list(mdb[tbl].find({}))
+                    cols_info = conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+                    valid_cols = [c[1] for c in cols_info]
+                    if not valid_cols:
+                        continue
+                    conn.execute(f"DELETE FROM {tbl}")
+                    if docs:
+                        placeholders = ", ".join("?" for _ in valid_cols)
+                        col_list = ", ".join(valid_cols)
+                        rows_to_insert = [tuple(d.get(col) for col in valid_cols) for d in docs]
+                        conn.executemany(
+                            f"INSERT OR REPLACE INTO {tbl} ({col_list}) VALUES ({placeholders})",
+                            rows_to_insert,
+                        )
+                conn.commit()
+                conn.execute("PRAGMA foreign_keys = ON;")
+                conn.close()
+
+            _local_mongo_version = remote_ver
+            with _sync_lock:
+                _sync_version = remote_ver
+                _sync_updated_at = remote_updated
+        except Exception as e:
+            print(f"[MongoDB] Hydrate note: {e}")
 
 
 app.add_middleware(
@@ -253,7 +435,7 @@ else:
 db_write_lock = threading.RLock()
 _db_initialized = False
 
-def get_db(timeout: float = 30.0) -> sqlite3.Connection:
+def _ensure_sqlite_ready():
     global _db_initialized
     if not _db_initialized:
         _db_initialized = True
@@ -261,6 +443,9 @@ def get_db(timeout: float = 30.0) -> sqlite3.Connection:
             init_db()
         except Exception:
             _db_initialized = False
+
+def get_db(timeout: float = 30.0) -> sqlite3.Connection:
+    _ensure_sqlite_ready()
     conn = sqlite3.connect(DB_PATH, timeout=timeout, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
@@ -875,7 +1060,12 @@ def read_root():
 
 @app.get("/api/health")
 def read_health():
-    return {"status": "healthy", "service": "Outing Backend", "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    return {
+        "status": "healthy",
+        "service": "Outing Backend",
+        "storage": "mongodb_atlas" if get_mongo_db() is not None else "sqlite_local",
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
 
 @app.get("/api/sync/version")
 def get_sync_version():
