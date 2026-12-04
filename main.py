@@ -1321,6 +1321,8 @@ async def update_outing(outing_id: str, item: OutingUpdate):
 async def delete_outing(outing_id: str):
     conn = get_db()
     c = conn.cursor()
+    c.execute("DELETE FROM card_votes WHERE card_id IN (SELECT id FROM cards WHERE outing_id = ?)", (outing_id,))
+    c.execute("DELETE FROM card_locks WHERE outing_id = ?", (outing_id,))
     c.execute("DELETE FROM cards WHERE outing_id = ?", (outing_id,))
     c.execute("DELETE FROM rsvps WHERE outing_id = ?", (outing_id,))
     c.execute("DELETE FROM messages WHERE outing_id = ?", (outing_id,))
