@@ -7,27 +7,81 @@ import hashlib
 import secrets
 import uuid
 import threading
-from collections import defaultdict, deque
+from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Outing Backend Server", version="2.1.0")
+app = FastAPI(title="Outing Backend Server", version="2.2.0")
 
-# --- RATE LIMITING & REQUEST HANDLING MIDDLEWARE ---
+# --- TOKEN BUCKET RATE LIMITING & REQUEST MANAGEMENT ---
+class TokenBucket:
+    """Thread-safe Token Bucket for smooth burst + sustained rate limiting."""
+    __slots__ = ("capacity", "refill_rate", "tokens", "last_refill", "last_seen")
+
+    def __init__(self, capacity: float, refill_rate: float, now: float):
+        self.capacity = capacity
+        self.refill_rate = refill_rate
+        self.tokens = capacity
+        self.last_refill = now
+        self.last_seen = now
+
+    def consume(self, now: float, cost: float = 1.0) -> tuple[bool, int, int]:
+        elapsed = max(0.0, now - self.last_refill)
+        self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_rate)
+        self.last_refill = now
+        self.last_seen = now
+
+        if self.tokens >= cost:
+            self.tokens -= cost
+            reset_sec = max(0, int((self.capacity - self.tokens) / self.refill_rate)) if self.refill_rate > 0 else 0
+            return True, int(self.tokens), reset_sec
+
+        wait_sec = max(1, int((cost - self.tokens) / self.refill_rate) + 1) if self.refill_rate > 0 else 60
+        return False, 0, wait_sec
+
+
 class RateLimitMiddleware:
-    """Thread-safe sliding-window per-IP rate limiter for FastAPI/Vercel."""
-    def __init__(self, app_instance, general_limit: int = 120, auth_limit: int = 20, window_seconds: int = 60):
+    """Per-IP multi-tier Token Bucket middleware with automatic stale bucket eviction."""
+    TIERS = {
+        "auth": (10.0, 20.0 / 60.0),   # 10 burst, 20 req/min sustained
+        "ai":   (15.0, 30.0 / 60.0),   # 15 burst, 30 req/min sustained
+        "api":  (60.0, 120.0 / 60.0),  # 60 burst, 120 req/min sustained
+    }
+
+    def __init__(self, app_instance, max_buckets: int = 2000, bucket_ttl: float = 300.0):
         self.app_instance = app_instance
-        self.general_limit = general_limit
-        self.auth_limit = auth_limit
-        self.window_seconds = window_seconds
-        self.requests: dict[str, deque[float]] = defaultdict(deque)
+        self.max_buckets = max_buckets
+        self.bucket_ttl = bucket_ttl
+        self.buckets: dict[str, TokenBucket] = {}
         self.lock = threading.Lock()
+        self._last_prune = time.monotonic()
+
+    def _classify_tier(self, path: str, method: str) -> str:
+        if path.startswith("/api/auth/"):
+            return "auth"
+        if path.startswith("/api/smart-engine/") or (method == "POST" and path.endswith("/cards")):
+            return "ai"
+        return "api"
+
+    def _prune_stale_buckets(self, now: float):
+        if now - self._last_prune < 60.0 and len(self.buckets) < self.max_buckets:
+            return
+        self._last_prune = now
+        cutoff = now - self.bucket_ttl
+        stale = [k for k, b in self.buckets.items() if b.last_seen < cutoff]
+        for k in stale:
+            del self.buckets[k]
+        # Hard cap eviction (oldest seen first)
+        if len(self.buckets) >= self.max_buckets:
+            by_age = sorted(self.buckets.items(), key=lambda kv: kv[1].last_seen)
+            for k, _ in by_age[: len(self.buckets) // 4]:
+                del self.buckets[k]
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -37,54 +91,103 @@ class RateLimitMiddleware:
         path = scope.get("path", "/")
         method = scope.get("method", "GET")
 
-        # Skip rate limiting for CORS preflight and health probes
         if method == "OPTIONS" or path in ("/", "/api/health"):
             await self.app_instance(scope, receive, send)
             return
 
-        # Extract real client IP behind Vercel / reverse proxy
         headers = {k.lower(): v for k, v in scope.get("headers", [])}
         forwarded = headers.get(b"x-forwarded-for", b"").decode("utf-8", errors="ignore")
         client_ip = forwarded.split(",")[0].strip() if forwarded else (scope.get("client") or ("unknown", 0))[0]
 
-        is_auth = path.startswith("/api/auth/")
-        limit = self.auth_limit if is_auth else self.general_limit
-        bucket_key = f"{client_ip}:{'auth' if is_auth else 'api'}"
+        tier = self._classify_tier(path, method)
+        capacity, refill_rate = self.TIERS[tier]
+        bucket_key = f"{client_ip}:{tier}"
         now = time.monotonic()
-        cutoff = now - self.window_seconds
 
         with self.lock:
-            q = self.requests[bucket_key]
-            while q and q[0] <= cutoff:
-                q.popleft()
-            if len(q) >= limit:
-                retry_after = max(1, int(self.window_seconds - (now - q[0])))
-                resp = JSONResponse(
-                    status_code=429,
-                    content={
-                        "detail": "Rate limit exceeded. Please slow down and try again shortly.",
-                        "retry_after_seconds": retry_after,
-                    },
-                    headers={
-                        "Retry-After": str(retry_after),
-                        "X-RateLimit-Limit": str(limit),
-                        "X-RateLimit-Remaining": "0",
-                    },
-                )
-                await resp(scope, receive, send)
-                return
-            q.append(now)
-            remaining = max(0, limit - len(q))
+            self._prune_stale_buckets(now)
+            bucket = self.buckets.get(bucket_key)
+            if bucket is None:
+                bucket = TokenBucket(capacity=capacity, refill_rate=refill_rate, now=now)
+                self.buckets[bucket_key] = bucket
+            allowed, remaining, wait_or_reset = bucket.consume(now)
+
+        limit_int = int(capacity)
+        policy = f"token-bucket; tier={tier}; burst={limit_int}"
+
+        if not allowed:
+            resp = JSONResponse(
+                status_code=429,
+                content={
+                    "detail": "Rate limit exceeded. Please slow down and try again shortly.",
+                    "tier": tier,
+                    "retry_after_seconds": wait_or_reset,
+                },
+                headers={
+                    "Retry-After": str(wait_or_reset),
+                    "X-RateLimit-Limit": str(limit_int),
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(wait_or_reset),
+                    "X-RateLimit-Policy": policy,
+                },
+            )
+            await resp(scope, receive, send)
+            return
 
         async def send_with_headers(message):
             if message["type"] == "http.response.start":
                 hdrs = list(message.get("headers", []))
-                hdrs.append((b"x-ratelimit-limit", str(limit).encode()))
+                hdrs.append((b"x-ratelimit-limit", str(limit_int).encode()))
                 hdrs.append((b"x-ratelimit-remaining", str(remaining).encode()))
+                hdrs.append((b"x-ratelimit-reset", str(wait_or_reset).encode()))
+                hdrs.append((b"x-ratelimit-policy", policy.encode()))
                 message["headers"] = hdrs
             await send(message)
 
         await self.app_instance(scope, receive, send_with_headers)
+
+
+class RequestGuardMiddleware:
+    """Enforces max payload size, attaches X-Request-ID and X-Process-Time headers."""
+    MAX_BODY_BYTES = 12 * 1024 * 1024  # 12 MB safety cap
+
+    def __init__(self, app_instance):
+        self.app_instance = app_instance
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app_instance(scope, receive, send)
+            return
+
+        headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        content_len_raw = headers.get(b"content-length", b"0").decode("ascii", errors="ignore")
+        try:
+            content_len = int(content_len_raw) if content_len_raw else 0
+        except ValueError:
+            content_len = 0
+
+        if content_len > self.MAX_BODY_BYTES:
+            resp = JSONResponse(
+                status_code=413,
+                content={"detail": "Payload too large. Maximum allowed size is 12 MB."},
+            )
+            await resp(scope, receive, send)
+            return
+
+        req_id = headers.get(b"x-request-id", b"").decode("utf-8", errors="ignore").strip() or uuid.uuid4().hex[:12]
+        start = time.perf_counter()
+
+        async def send_with_meta(message):
+            if message["type"] == "http.response.start":
+                elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+                hdrs = list(message.get("headers", []))
+                hdrs.append((b"x-request-id", req_id.encode()))
+                hdrs.append((b"x-process-time", f"{elapsed_ms}ms".encode()))
+                message["headers"] = hdrs
+            await send(message)
+
+        await self.app_instance(scope, receive, send_with_meta)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -93,7 +196,15 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.add_middleware(RateLimitMiddleware, general_limit=120, auth_limit=20, window_seconds=60)
+app.add_middleware(RateLimitMiddleware)
+app.add_middleware(RequestGuardMiddleware)
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content={"detail": "Invalid request payload", "errors": exc.errors()},
+    )
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
